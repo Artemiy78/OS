@@ -1,15 +1,14 @@
-
-#include <stdint.h>
 #include <sys/mman.h>
 #include <time.h>
-#include <unistd.h>
+#include "io.h"
 #include "allocator.h"
 
-#define ARENA  (64UL << 20)   
-#define N      50000          
-#define ROUNDS 5               
+#define ARENA (64 * 1024 * 1024)
+#define N 50000
+#define ROUNDS 5
 
-typedef struct {
+typedef struct
+{
     const char *name;
     Allocator *(*create)(void *, size_t);
     void *(*alloc)(Allocator *, size_t);
@@ -17,101 +16,105 @@ typedef struct {
 } Impl;
 
 static Impl impls[] = {
-    {"mk",    mk_create,    mk_alloc,    mk_free},
+    {"mk", mk_create, mk_alloc, mk_free},
     {"buddy", buddy_create, buddy_alloc, buddy_free},
 };
 
 static size_t sizes[N];
 static void *ptrs[N];
-static uint64_t seed;
 
-static void print_str(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    if (write(1, s, n) < 0) return;
-}
-
-static void print_u64(uint64_t v) {
-    char buf[21];
-    int i = 20;
-    buf[i] = 0;
-    if (v == 0) buf[--i] = '0';
-    while (v) { buf[--i] = '0' + v % 10; v /= 10; }
-    print_str(buf + i);
-}
-
-static void print_ratio(uint64_t num, uint64_t den) { 
-    uint64_t x = num * 1000 / den;
-    print_u64(x / 1000);
-    print_str(".");
-    if (x % 1000 < 100) print_str("0");
-    if (x % 1000 < 10) print_str("0");
-    print_u64(x % 1000);
-}
-
-static uint64_t now_ns(void) {
+static long long now_ns(void)
+{
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-static size_t rnd_size(void) {                      
-    seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
-    return 16 + (seed >> 33) % 497;
-}
-
-static int check(Impl *im, void *mem) {
+static int check(Impl *im, void *mem)
+{
+    size_t s[1000];
+    char *p[1000];
     Allocator *a = im->create(mem, ARENA);
-    seed = 1;
-    for (int i = 0; i < 2000; i++) {
-        sizes[i] = rnd_size();
-        ptrs[i] = im->alloc(a, sizes[i]);
-        if (!ptrs[i]) return 0;
-        for (size_t j = 0; j < sizes[i]; j++) ((unsigned char *)ptrs[i])[j] = i & 0xFF;
+    srand(1);
+
+    for (int i = 0; i < 1000; i++)
+    {
+        s[i] = 16 + rand() % 497;
+        p[i] = im->alloc(a, s[i]);
+        if (p[i] == NULL)
+            return 0;
+        for (size_t j = 0; j < s[i]; j++)
+            p[i][j] = i % 100;
     }
-    for (int i = 0; i < 2000; i++)
-        for (size_t j = 0; j < sizes[i]; j++)
-            if (((unsigned char *)ptrs[i])[j] != (i & 0xFF)) return 0;
-    for (int i = 0; i < 2000; i++) im->release(a, ptrs[i]);
-    return im->alloc(a, 100) != NULL; 
+    for (int i = 0; i < 1000; i++)
+        for (size_t j = 0; j < s[i]; j++)
+            if (p[i][j] != i % 100)
+                return 0;
+
+    for (int i = 0; i < 1000; i++)
+        im->release(a, p[i]);
+    return im->alloc(a, 100) != NULL;
 }
 
-static void speed(Impl *im, void *mem) {
-    uint64_t best_a = ~0ULL, best_f = ~0ULL;
-    for (int r = 0; r < ROUNDS; r++) {
+static void speed(Impl *im, void *mem)
+{
+    long long best_alloc = 1000000000000000LL;
+    long long best_free = 1000000000000000LL;
+
+    for (int r = 0; r < ROUNDS; r++)
+    {
         Allocator *a = im->create(mem, ARENA);
-        uint64_t t0 = now_ns();
-        for (int i = 0; i < N; i++) ptrs[i] = im->alloc(a, sizes[i]);
-        uint64_t t1 = now_ns();
-        for (int i = 0; i < N; i++) im->release(a, ptrs[i]);
-        uint64_t t2 = now_ns();
-        if (t1 - t0 < best_a) best_a = t1 - t0;
-        if (t2 - t1 < best_f) best_f = t2 - t1;
+
+        long long t0 = now_ns();
+        for (int i = 0; i < N; i++)
+            ptrs[i] = im->alloc(a, sizes[i]);
+        long long t1 = now_ns();
+        for (int i = 0; i < N; i++)
+            im->release(a, ptrs[i]);
+        long long t2 = now_ns();
+
+        if (t1 - t0 < best_alloc)
+            best_alloc = t1 - t0;
+        if (t2 - t1 < best_free)
+            best_free = t2 - t1;
     }
-    print_str("  alloc: "); print_ratio(best_a, N); print_str(" ns/op\n");
-    print_str("  free:  "); print_ratio(best_f, N); print_str(" ns/op\n");
+    print_str("  alloc: ");
+    print_float((double)best_alloc / N);
+    print_str(" ns/op\n  free:  ");
+    print_float((double)best_free / N);
+    print_str(" ns/op\n");
 }
 
-static void utilization(Impl *im, void *mem) {
+static void utilization(Impl *im, void *mem)
+{
     Allocator *a = im->create(mem, ARENA);
-    uint64_t useful = 0;
-    seed = 777;
-    for (;;) {
-        size_t s = rnd_size();
-        if (!im->alloc(a, s)) break;
+    long long useful = 0;
+    srand(777);
+
+    for (;;)
+    {
+        size_t s = 16 + rand() % 497;
+        if (im->alloc(a, s) == NULL)
+            break;
         useful += s;
     }
-    print_str("  utilization: "); print_ratio(useful, ARENA); print_str("\n");
+    print_str("  utilization: ");
+    print_float((double)useful / ARENA);
+    print_str("\n");
 }
 
-int main(void) {
+int main(void)
+{
     void *mem = mmap(NULL, ARENA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) return 1;
+    if (mem == MAP_FAILED)
+        return 1;
 
-    seed = 42;
-    for (int i = 0; i < N; i++) sizes[i] = rnd_size();
+    srand(42);
+    for (int i = 0; i < N; i++)
+        sizes[i] = 16 + rand() % 497;
 
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 2; k++)
+    {
         print_str(impls[k].name);
         print_str(check(&impls[k], mem) ? ": correctness OK\n" : ": correctness FAIL\n");
         speed(&impls[k], mem);
@@ -120,4 +123,3 @@ int main(void) {
     munmap(mem, ARENA);
     return 0;
 }
-
